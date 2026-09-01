@@ -28,7 +28,7 @@ def test_repeated_observation_records_exposure_changes():
 
     assert updated["change"] == {
         "is_new_asset": False,
-        "added_technologies": ["FastAPI"],
+        "added_technologies": ["fastapi"],
         "removed_technologies": [],
         "new_finding_ids": ["public-admin-interface"],
     }

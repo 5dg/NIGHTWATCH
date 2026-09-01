@@ -20,8 +20,9 @@ The current product is intentionally a **submitted-observation system**, not an 
 ## Current capabilities
 
 - Typed domain, subdomain, web-service, cloud-service, and repository observations
-- Explicit `authorized_scope: true` server-side requirement
-- Domain-suffix scope validation before an asset is accepted
+- Strict boolean `authorized_scope: true` server-side requirement
+- Canonical hostname validation and domain-label scope enforcement before an asset is accepted
+- Server-configured scope registry through `NIGHTWATCH_ALLOWED_SCOPES`
 - Caller-supplied technology fingerprint normalization
 - Deterministic findings for internet exposure, missing baseline security headers, legacy TLS, and public admin interfaces
 - Explainable risk scores and low/medium/high classifications
@@ -121,7 +122,11 @@ The output includes normalized metadata, findings, risk, change intelligence, pr
 
 ## State behavior
 
-The MVP keeps submitted observations in process memory. This makes it self-contained and easy to demonstrate, but observations reset when the service restarts. Production deployment requires a durable repository, migrations, retention controls, authentication, and an immutable audit trail.
+The MVP keeps at most 500 submitted observations in process memory. This makes it self-contained and easy to demonstrate, but observations reset when the service restarts. The API is unauthenticated and should be operated only in a controlled environment. Production deployment requires a durable repository, migrations, retention controls, authentication, tenant isolation, and an immutable audit trail.
+
+`NIGHTWATCH_ALLOWED_SCOPES` is a comma-separated server-side registry of root domains the API will accept. It defaults to the reserved demonstration scope `example.com`; deployments must explicitly configure their approved organizational scopes.
+
+The response safety fields describe the NIGHTWATCH code path taken for that record; they are not independent network-monitoring or audit evidence.
 
 ## Run and verify
 
