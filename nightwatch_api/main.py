@@ -1,53 +1,66 @@
 """NIGHTWATCH: safe external attack-surface intelligence API."""
 
 import os
-import re
-from datetime import UTC, datetime
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from functools import lru_cache
 from typing import Annotated, Literal
-from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException, status
 from pydantic import BaseModel, Field, StrictBool
+
+from nightwatch_api.findings import (
+    assess_risk,
+    build_findings,
+    check_security_headers,
+    check_tls_version,
+    classify,
+)
+from nightwatch_api.hostnames import (
+    InvalidHostname,
+    ScopeConfigurationError,
+    canonical_hostname,
+    canonical_scope,
+    is_in_scope,
+    parse_allowed_scopes,
+)
+from nightwatch_api.inventory import Inventory, InventoryFull
+
+MAX_ASSETS = 2000
+MAX_HISTORY = 500
+SAFETY = {
+    "submitted_observation_only": True,
+    "active_scanning_performed": False,
+    "network_activity_performed": False,
+}
+BoundedText = Annotated[str, Field(min_length=1, max_length=100)]
+Hostname = Annotated[str, Field(min_length=3, max_length=254)]
+
+assets = Inventory(MAX_ASSETS, MAX_HISTORY)
+cached_allowed_scopes = lru_cache(maxsize=1)(parse_allowed_scopes)
+
+
+def configured_scopes() -> frozenset[str]:
+    return cached_allowed_scopes(os.getenv("NIGHTWATCH_ALLOWED_SCOPES"))
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+    configured_scopes()
+    yield
+
 
 app = FastAPI(
     title="NIGHTWATCH",
     version="0.1.0",
     description="Submitted-observation attack-surface intelligence without active scanning.",
+    lifespan=lifespan,
 )
-assets: list[dict] = []
-MAX_ASSETS = 500
-HOST_LABEL = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
-BoundedText = Annotated[str, Field(min_length=1, max_length=100)]
-REQUIRED_SECURITY_HEADERS = {
-    "content-security-policy",
-    "strict-transport-security",
-    "x-content-type-options",
-}
-
-
-def canonical_hostname(value: str) -> str:
-    try:
-        hostname = value.strip().rstrip(".").encode("idna").decode("ascii").lower()
-    except UnicodeError:
-        raise HTTPException(status_code=422, detail="Invalid hostname.") from None
-    labels = hostname.split(".")
-    if len(labels) < 2 or len(hostname) > 253 or any(not HOST_LABEL.fullmatch(label) for label in labels):
-        raise HTTPException(status_code=422, detail="Invalid hostname.")
-    return hostname
-
-
-def configured_scopes() -> set[str]:
-    values = os.getenv("NIGHTWATCH_ALLOWED_SCOPES", "example.com").split(",")
-    return {canonical_hostname(value) for value in values if value.strip()}
-
-
-def trim_assets() -> None:
-    del assets[MAX_ASSETS:]
 
 
 class AssetObservation(BaseModel):
-    scope_domain: str = Field(min_length=3, max_length=253)
-    asset: str = Field(min_length=3, max_length=253)
+    scope_domain: Hostname
+    asset: Hostname
     asset_type: Literal["domain", "subdomain", "web_service", "cloud_service", "repository"]
     authorized_scope: StrictBool = False
     source: str = Field(min_length=2, max_length=80)
@@ -56,6 +69,10 @@ class AssetObservation(BaseModel):
     security_headers: list[BoundedText] = Field(default_factory=list, max_length=30)
     tls_version: str | None = Field(default=None, max_length=30)
     admin_interface: StrictBool = False
+
+
+def normalized_names(values: list[str]) -> list[str]:
+    return sorted({value.strip().lower() for value in values if value.strip()})
 
 
 @app.get("/api/health")
@@ -73,84 +90,66 @@ def health() -> dict[str, str | bool]:
 def create_asset(observation: AssetObservation) -> dict:
     if not observation.authorized_scope:
         raise HTTPException(status_code=403, detail="Explicit scope authorization is required.")
-    scope = canonical_hostname(observation.scope_domain)
-    asset_name = canonical_hostname(observation.asset)
-    if scope not in configured_scopes():
+    try:
+        allowed_scopes = configured_scopes()
+    except ScopeConfigurationError:
+        raise HTTPException(
+            status_code=503, detail="The server's NIGHTWATCH_ALLOWED_SCOPES setting is invalid."
+        ) from None
+    try:
+        scope = canonical_scope(observation.scope_domain)
+    except InvalidHostname as error:
+        raise HTTPException(status_code=422, detail=f"Invalid hostname in scope_domain: {error}") from None
+    try:
+        hostname = canonical_hostname(observation.asset)
+    except InvalidHostname as error:
+        raise HTTPException(status_code=422, detail=f"Invalid hostname in asset: {error}") from None
+    if scope not in allowed_scopes:
         raise HTTPException(status_code=403, detail="Scope is not registered by the service.")
-    if asset_name != scope and not asset_name.endswith(f".{scope}"):
+    if not is_in_scope(hostname, scope):
         raise HTTPException(status_code=422, detail="Asset is outside the declared scope domain.")
 
-    supplied_headers = {header.strip().lower() for header in observation.security_headers if header.strip()}
-    technologies = sorted({technology.strip().lower() for technology in observation.technologies if technology.strip()})
-    missing_headers = sorted(REQUIRED_SECURITY_HEADERS - supplied_headers)
-    findings = []
-    if observation.internet_exposed:
-        findings.append({"id": "internet-exposed-service", "severity": "low", "score": 20})
-    findings.extend(
-        {
-            "id": f"missing-{header}",
-            "severity": "low",
-            "score": 10,
-        }
-        for header in missing_headers
-    )
-    if observation.admin_interface and observation.internet_exposed:
-        findings.append({"id": "public-admin-interface", "severity": "high", "score": 30})
-    if observation.tls_version in {"SSLv3", "TLSv1", "TLSv1.0", "TLSv1.1"}:
-        findings.append({"id": "legacy-tls-version", "severity": "medium", "score": 20})
-
-    score = min(100, sum(finding["score"] for finding in findings))
-    previous = next(
-        (item for item in assets if item["scope_domain"] == scope and item["asset"] == asset_name),
-        None,
-    )
-    previous_technologies = set(previous["technologies"]) if previous else set()
-    previous_findings = {finding["id"] for finding in previous["findings"]} if previous else set()
-    record = {
-        "id": str(uuid4()),
+    normalized = {
         "scope_domain": scope,
-        "asset": asset_name,
+        "asset": hostname,
         "asset_type": observation.asset_type,
         "scope_validated": True,
         "source": observation.source,
         "internet_exposed": observation.internet_exposed,
-        "technologies": technologies,
-        "security_headers": sorted(supplied_headers),
+        "admin_interface": observation.admin_interface,
+        "technologies": normalized_names(observation.technologies),
+        "security_headers": normalized_names(observation.security_headers),
         "tls_version": observation.tls_version,
-        "findings": findings,
-        "risk": {
-            "score": score,
-            "classification": "high" if score >= 70 else "medium" if score >= 40 else "low",
-        },
-        "change": {
-            "is_new_asset": previous is None,
-            "added_technologies": sorted(set(technologies) - previous_technologies),
-            "removed_technologies": sorted(previous_technologies - set(technologies)),
-            "new_finding_ids": sorted(
-                {finding["id"] for finding in findings} - previous_findings
-            ),
-        },
-        "observed_at": datetime.now(UTC).isoformat(),
-        "safety": {
-            "submitted_observation_only": True,
-            "active_scanning_performed": False,
-            "network_activity_performed": False,
+        "checks": {
+            "security_headers": check_security_headers(observation.asset_type, observation.internet_exposed),
+            "tls_version": check_tls_version(observation.tls_version),
         },
     }
-    assets.insert(0, record)
-    trim_assets()
-    return record
+    findings = build_findings(normalized)
+    try:
+        return assets.record(
+            {**normalized, "findings": findings, "risk": assess_risk(findings), "safety": SAFETY}
+        )
+    except InventoryFull:
+        raise HTTPException(
+            status_code=507,
+            detail=f"The inventory already holds its limit of {assets.max_assets} assets. "
+            "Known assets can still be updated.",
+        ) from None
 
 
 @app.get("/api/assets")
 def list_assets() -> dict:
-    trim_assets()
+    snapshot = assets.snapshot()
     return {
-        "total": len(assets),
-        "items": assets,
+        "total": len(snapshot.history),
+        "items": snapshot.history,
+        "assets": snapshot.current,
         "summary": {
-            "high_risk": sum(item["risk"]["classification"] == "high" for item in assets),
-            "internet_exposed": sum(item["internet_exposed"] for item in assets),
+            "assets_observed": len(snapshot.current),
+            "high_risk": sum(item["risk"]["classification"] == "high" for item in snapshot.current),
+            "internet_exposed": sum(item["internet_exposed"] for item in snapshot.current),
+            "observations_dropped": snapshot.dropped,
             "collection_mode": "submitted_observations_only",
         },
     }
@@ -158,23 +157,16 @@ def list_assets() -> dict:
 
 @app.get("/api/reports/latest")
 def latest_report() -> dict:
-    trim_assets()
-    priority_asset = max(assets, key=lambda item: item["risk"]["score"], default=None)
-    score = round(sum(item["risk"]["score"] for item in assets) / len(assets)) if assets else 0
+    current = assets.snapshot().current
+    priority_asset = max(current, key=lambda item: item["risk"]["score"], default=None)
+    score = round(sum(item["risk"]["score"] for item in current) / len(current)) if current else 0
     return {
-        "assets_observed": len(assets),
-        "overall_risk": {
-            "score": score,
-            "classification": "high" if score >= 70 else "medium" if score >= 40 else "low",
-        },
+        "assets_observed": len(current),
+        "overall_risk": {"score": score, "classification": classify(score)},
         "priority_asset": priority_asset,
         "recommendations": [
             "Validate high-risk findings against the authoritative asset inventory.",
             "Confirm exposure through an approved assessment workflow before remediation.",
         ],
-        "safety": {
-            "submitted_observation_only": True,
-            "active_scanning_performed": False,
-            "network_activity_performed": False,
-        },
+        "safety": SAFETY,
     }

@@ -19,7 +19,7 @@ def test_repeated_observation_records_exposure_changes():
             "x-content-type-options",
         ],
     }
-    client.post("/api/assets", json=base)
+    first = client.post("/api/assets", json=base).json()
 
     updated = client.post(
         "/api/assets",
@@ -28,7 +28,14 @@ def test_repeated_observation_records_exposure_changes():
 
     assert updated["change"] == {
         "is_new_asset": False,
+        "status": "changed",
+        "previous_observation_id": first["id"],
         "added_technologies": ["fastapi"],
         "removed_technologies": [],
+        "added_security_headers": [],
+        "removed_security_headers": [],
         "new_finding_ids": ["public-admin-interface"],
+        "resolved_finding_ids": [],
+        "unconfirmed_finding_ids": [],
+        "field_changes": {"admin_interface": {"previous": False, "current": True}},
     }
